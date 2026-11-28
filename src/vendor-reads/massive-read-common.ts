@@ -18,15 +18,15 @@ export const MASSIVE_REST_BASE_URL = "https://api.massive.com";
 const MASSIVE_DATA_STATUSES = new Set(["OK", "DELAYED"]);
 
 /**
- * The credential setter for a Massive URL. `next_url` carries the cursor but
- * not the key, so the key is (re)set on every page.
+ * The Massive credential as a request header (`Authorization: Bearer`, which
+ * the vendor accepts in place of the `apiKey` query parameter). Keeping the
+ * key out of the URL means no `next_url`, redirect target or logged URL can
+ * carry it.
  *
  * @param apiKey - The Massive API key.
  */
-export function massiveAuthorize(apiKey: string): (url: URL) => void {
-  return (url: URL): void => {
-    url.searchParams.set("apiKey", apiKey);
-  };
+export function massiveAuthHeaders(apiKey: string): Readonly<Record<string, string>> {
+  return { Authorization: `Bearer ${apiKey}` };
 }
 
 /**

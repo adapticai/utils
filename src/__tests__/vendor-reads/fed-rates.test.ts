@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { fetchFedFundingConditions, fetchFedTreasuryYields } from "../../vendor-reads";
-import { fakeVendor, onPath, steppingClock } from "./fake-vendor-fetch";
+import { fakeVendor, keyInHeaderOnly, onPath, steppingClock } from "./fake-vendor-fetch";
 import treasuryDocSample from "./fixtures/massive-fed-treasury-yields-doc-sample.json";
 import fundingDocSample from "./fixtures/massive-fed-funding-conditions-doc-sample.json";
 import nyfedEffr from "./fixtures/nyfed-effr-last-2.json";
@@ -10,8 +10,13 @@ import nyfedSofr from "./fixtures/nyfed-sofr-last-2.json";
 const KEY = "test-key-not-a-secret";
 const TREASURY_PATH = "/fed/v1/treasury-yields";
 const FUNDING_PATH = "/fed/v1/funding-conditions";
-const NYFED_EFFR_LATEST = "/api/rates/unsecured/effr/last/1.json";
-const NYFED_SOFR_LATEST = "/api/rates/secured/sofr/last/1.json";
+const NYFED_EFFR_LATEST = "/api/rates/unsecured/effr/last/5.json";
+const NYFED_SOFR_LATEST = "/api/rates/secured/sofr/last/5.json";
+
+/** A recorded body keeping only the prints on the given effective dates. */
+function printsOn(body: { refRates: ReadonlyArray<{ effectiveDate: string }> }, dates: readonly string[]): unknown {
+  return { refRates: body.refRates.filter((row) => dates.includes(row.effectiveDate)) };
+}
 
 describe("fetchFedTreasuryYields", () => {
   it("reads the latest par-yield row in percent, a tenor the row omits staying null", async () => {
@@ -33,7 +38,7 @@ describe("fetchFedTreasuryYields", () => {
     expect(read.receivedAtMs).toBeGreaterThan(read.requestedAtMs);
     expect(vendor.calls[0].searchParams.get("sort")).toBe("date.desc");
     expect(vendor.calls[0].searchParams.get("limit")).toBe("1");
-    expect(vendor.calls[0].searchParams.get("apiKey")).toBe(KEY);
+    expect(keyInHeaderOnly(vendor.requests[0], KEY)).toBe(true);
   });
 
   it("does not page past the latest row even when the vendor offers a next page", async () => {
@@ -70,7 +75,7 @@ describe("fetchFedTreasuryYields", () => {
     expect(vendor.calls[0].searchParams.get("date.gte")).toBe("2026-11-24");
     expect(vendor.calls[0].searchParams.get("date.lte")).toBe("2026-11-26");
     expect(vendor.calls[0].searchParams.get("sort")).toBe("date.asc");
-    expect(vendor.calls[1].searchParams.get("apiKey")).toBe(KEY);
+    expect(keyInHeaderOnly(vendor.requests[1], KEY)).toBe(true);
   });
 
   it("reports a failed second page as incomplete", async () => {
@@ -108,6 +113,13 @@ describe("fetchFedTreasuryYields", () => {
     });
     const malformed = await fetchFedTreasuryYields({ apiKey: KEY, window: { kind: "range", from: "27/11/2026" }, fetch: vendor.fetch });
     const noKey = await fetchFedTreasuryYields({ apiKey: "", fetch: vendor.fetch });
+    const nanBound = await fetchFedTreasuryYields({
+      apiKey: KEY,
+      window: { kind: "range", from: "2026-11-01" },
+      maxPages: Number.NaN,
+      fetch: vendor.fetch,
+    });
+    expect(nanBound.kind === "failed" && nanBound.failure.cause).toBe("invalid_request");
     expect(inverted.kind === "failed" && inverted.failure.cause).toBe("invalid_request");
     expect(malformed.kind === "failed" && malformed.failure.cause).toBe("invalid_request");
     expect(noKey.kind === "failed" && noKey.failure.cause).toBe("missing_api_key");
@@ -150,7 +162,7 @@ describe("fetchFedFundingConditions (New York Fed)", () => {
     { match: onPath(NYFED_SOFR_LATEST), answer: { body: nyfedSofr } },
   ];
 
-  it("merges the recorded EFFR and SOFR prints by effective date, needing no credential", async () => {
+  it("reads the latest row at the newest date both recorded rates carry, needing no credential", async () => {
     const vendor = fakeVendor(nyfedRoutes);
     const read = await fetchFedFundingConditions({ source: "nyfed", fetch: vendor.fetch, nowMs: steppingClock() });
 
@@ -158,8 +170,8 @@ describe("fetchFedFundingConditions (New York Fed)", () => {
     if (read.kind !== "complete") return;
     expect(read.pagesRead).toBe(2);
     expect(read.value.source).toBe("nyfed");
-    expect(read.value.rows.map((row) => row.date)).toEqual(["2026-11-24", "2026-11-25"]);
-    const latest = read.value.rows[1];
+    expect(read.value.rows.map((row) => row.date)).toEqual(["2026-11-25"]);
+    const latest = read.value.rows[0];
     expect(latest.effectiveFedFundsRate).toBe(3.88);
     expect(latest.effectiveFedFundsVolumeBn).toBe(84);
     expect(latest.fedFundsTargetLower).toBe(3.75);
@@ -174,6 +186,78 @@ describe("fetchFedFundingConditions (New York Fed)", () => {
       expect(call.hostname).toBe("markets.newyorkfed.org");
       expect(call.searchParams.has("apiKey")).toBe(false);
     }
+    for (const request of vendor.requests) expect(request.headers["Authorization"]).toBeUndefined();
+  });
+
+  it("aligns latest on the common date when SOFR has published a day EFFR has not yet", async () => {
+    const vendor = fakeVendor([
+      { match: onPath(NYFED_EFFR_LATEST), answer: { body: printsOn(nyfedEffr, ["2026-11-24"]) } },
+      { match: onPath(NYFED_SOFR_LATEST), answer: { body: nyfedSofr } },
+    ]);
+    const read = await fetchFedFundingConditions({ source: "nyfed", fetch: vendor.fetch, nowMs: steppingClock() });
+
+    expect(read.kind).toBe("complete");
+    if (read.kind !== "complete") return;
+    expect(read.value.rows).toHaveLength(1);
+    const [row] = read.value.rows;
+    expect(row.date).toBe("2026-11-24");
+    expect(row.effectiveFedFundsRate).toBe(3.88);
+    expect(row.effectiveFedFundsVolumeBn).toBe(88);
+    expect(row.sofr).toBe(3.94);
+  });
+
+  it("reports latest prints sharing no date as sources_misaligned, never a one-rate row", async () => {
+    const vendor = fakeVendor([
+      { match: onPath(NYFED_EFFR_LATEST), answer: { body: printsOn(nyfedEffr, ["2026-11-24"]) } },
+      { match: onPath(NYFED_SOFR_LATEST), answer: { body: printsOn(nyfedSofr, ["2026-11-25"]) } },
+    ]);
+    const read = await fetchFedFundingConditions({ source: "nyfed", fetch: vendor.fetch, nowMs: steppingClock() });
+    expect(read.kind).toBe("incomplete");
+    if (read.kind !== "incomplete") return;
+    expect(read.reason).toBe("sources_misaligned");
+    expect(read.rowsDiscarded).toBe(2);
+  });
+
+  it("reports one rate answering no print, or only unreadable prints, as incomplete", async () => {
+    const emptyEffr = fakeVendor([
+      { match: onPath(NYFED_EFFR_LATEST), answer: { body: { refRates: [] } } },
+      { match: onPath(NYFED_SOFR_LATEST), answer: { body: nyfedSofr } },
+    ]);
+    const emptyRead = await fetchFedFundingConditions({ source: "nyfed", fetch: emptyEffr.fetch, nowMs: steppingClock() });
+    expect(emptyRead.kind === "incomplete" && emptyRead.reason).toBe("reference_incomplete");
+    expect(emptyRead.kind === "incomplete" && emptyRead.failure).toBeNull();
+    expect(emptyRead.kind === "incomplete" && emptyRead.rowsDiscarded).toBe(2);
+
+    const mistyped = fakeVendor([
+      { match: onPath(NYFED_EFFR_LATEST), answer: { body: nyfedSofr } },
+      { match: onPath(NYFED_SOFR_LATEST), answer: { body: nyfedSofr } },
+    ]);
+    const mistypedRead = await fetchFedFundingConditions({ source: "nyfed", fetch: mistyped.fetch, nowMs: steppingClock() });
+    expect(mistypedRead.kind).toBe("incomplete");
+    if (mistypedRead.kind !== "incomplete") return;
+    expect(mistypedRead.reason).toBe("reference_incomplete");
+    expect(mistypedRead.failure?.cause).toBe("invalid_payload");
+    expect(mistypedRead.failure?.detail).toBe("EFFR: every print unreadable (2)");
+    expect(mistypedRead.rowsDiscarded).toBe(4);
+  });
+
+  it("keeps a range date one publisher did not print with that rate null", async () => {
+    const vendor = fakeVendor([
+      { match: onPath("/api/rates/unsecured/effr/search.json"), answer: { body: nyfedEffr } },
+      { match: onPath("/api/rates/secured/sofr/search.json"), answer: { body: printsOn(nyfedSofr, ["2026-11-24"]) } },
+    ]);
+    const read = await fetchFedFundingConditions({
+      source: "nyfed",
+      window: { kind: "range", from: "2026-11-24", to: "2026-11-25" },
+      fetch: vendor.fetch,
+      nowMs: steppingClock(),
+    });
+    expect(read.kind).toBe("complete");
+    if (read.kind !== "complete") return;
+    expect(read.value.rows.map((row) => [row.date, row.effectiveFedFundsRate, row.sofr])).toEqual([
+      ["2026-11-24", 3.88, 3.94],
+      ["2026-11-25", 3.88, null],
+    ]);
   });
 
   it("asks the search endpoint for a date range", async () => {
@@ -187,7 +271,7 @@ describe("fetchFedFundingConditions (New York Fed)", () => {
       fetch: vendor.fetch,
       nowMs: steppingClock(),
     });
-    expect(read.kind).toBe("complete");
+    expect(read.kind === "complete" && read.value.rows.map((row) => row.date)).toEqual(["2026-11-24", "2026-11-25"]);
     expect(vendor.calls[0].searchParams.get("startDate")).toBe("2026-11-24");
     expect(vendor.calls[0].searchParams.get("endDate")).toBe("2026-11-25");
   });
@@ -206,7 +290,7 @@ describe("fetchFedFundingConditions (New York Fed)", () => {
     expect(read.rowsDiscarded).toBe(2);
   });
 
-  it("reads both rates empty as empty, and a mistyped row as unreadable", async () => {
+  it("reads both rates empty as empty, and a mistyped print alongside readable ones as counted", async () => {
     const empty = fakeVendor([
       { match: onPath(NYFED_EFFR_LATEST), answer: { body: { refRates: [] } } },
       { match: onPath(NYFED_SOFR_LATEST), answer: { body: { refRates: [] } } },
@@ -214,13 +298,14 @@ describe("fetchFedFundingConditions (New York Fed)", () => {
     const emptyRead = await fetchFedFundingConditions({ source: "nyfed", fetch: empty.fetch, nowMs: steppingClock() });
     expect(emptyRead.kind).toBe("empty");
 
-    const mistyped = fakeVendor([
-      { match: onPath(NYFED_EFFR_LATEST), answer: { body: nyfedSofr } },
+    const withStray = { refRates: [...nyfedEffr.refRates, nyfedSofr.refRates[0]] };
+    const mixed = fakeVendor([
+      { match: onPath(NYFED_EFFR_LATEST), answer: { body: withStray } },
       { match: onPath(NYFED_SOFR_LATEST), answer: { body: nyfedSofr } },
     ]);
-    const mistypedRead = await fetchFedFundingConditions({ source: "nyfed", fetch: mistyped.fetch, nowMs: steppingClock() });
-    expect(mistypedRead.kind === "complete" && mistypedRead.value.unreadableRows).toBe(2);
-    expect(mistypedRead.kind === "complete" && mistypedRead.value.rows[0].effectiveFedFundsRate).toBeNull();
+    const mixedRead = await fetchFedFundingConditions({ source: "nyfed", fetch: mixed.fetch, nowMs: steppingClock() });
+    expect(mixedRead.kind === "complete" && mixedRead.value.unreadableRows).toBe(1);
+    expect(mixedRead.kind === "complete" && mixedRead.value.rows[0].effectiveFedFundsRate).toBe(3.88);
   });
 
   it("needs both ends of a range before any request", async () => {

@@ -35,9 +35,16 @@ export interface PagedRows<Row> {
 export interface ReadAllPagesArgs<Row> {
   /** The first page's URL, WITHOUT credentials. */
   readonly firstUrl: string;
-  /** Adds the credential to a URL (first page and every `next_url`). */
-  readonly authorize: (url: URL) => void;
-  /** Maximum pages to request; reaching it with a next page pending is `incomplete`. */
+  /**
+   * Request headers carrying the credential, sent on every page. The key
+   * never goes into a URL, so a `next_url` cannot carry it anywhere.
+   */
+  readonly authHeaders: Readonly<Record<string, string>>;
+  /**
+   * Maximum pages to request, a positive integer (anything else is
+   * `invalid_request` before any request); reaching it with a next page
+   * pending is `incomplete`.
+   */
   readonly maxPages: number;
   readonly http: ResolvedVendorHttp;
   readonly parsePage: (body: unknown) => PageParse<Row>;
@@ -46,6 +53,21 @@ export interface ReadAllPagesArgs<Row> {
    * failure stops the page set as though the vendor had answered it.
    */
   readonly beforeRequest?: () => Promise<VendorReadFailure | null>;
+}
+
+/**
+ * Check a caller's page bound: a positive integer, else an `invalid_request`
+ * failure (a NaN bound would never be reached, so the read would be bounded
+ * only by the repeated-link check).
+ *
+ * @param maxPages - The bound.
+ * @param name - The option's name, for the failure detail.
+ * @returns Null when valid, else the failure.
+ */
+export function pageBoundProblem(maxPages: number, name: string): VendorReadFailure | null {
+  return Number.isInteger(maxPages) && maxPages >= 1
+    ? null
+    : vendorFailure("invalid_request", `${name} must be a positive integer`);
 }
 
 /**
@@ -64,6 +86,10 @@ export interface ReadAllPagesArgs<Row> {
 export async function readAllPages<Row>(args: ReadAllPagesArgs<Row>): Promise<VendorRead<PagedRows<Row>>> {
   const { http } = args;
   const requestedAtMs = http.nowMs();
+  const boundProblem = pageBoundProblem(args.maxPages, "maxPages");
+  if (boundProblem !== null) {
+    return { kind: "failed", failure: boundProblem, requestedAtMs, receivedAtMs: requestedAtMs, pagesRead: 0 };
+  }
   const origin = new URL(args.firstUrl).origin;
   const seen = new Set<string>();
   const rows: Row[] = [];
@@ -113,8 +139,7 @@ export async function readAllPages<Row>(args: ReadAllPagesArgs<Row>): Promise<Ve
         return stop(blocked, "page_failed");
       }
     }
-    args.authorize(url);
-    const fetched = await getVendorJson(url.toString(), http);
+    const fetched = await getVendorJson(url.toString(), http, args.authHeaders);
     receivedAtMs = fetched.receivedAtMs;
     if (!fetched.ok) return stop(fetched.failure, "page_failed");
     const page = args.parsePage(fetched.body);

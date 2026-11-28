@@ -4,10 +4,17 @@
  * credential). The engine's risk-free-rate ladder reads SOFR from the same
  * API as its last rung (`nyfed_sofr`).
  *
- * Each rate is one request (`last/1.json` for the latest print, or
+ * Each rate is one request (`last/N.json` for the latest prints, or
  * `search.json?startDate&endDate` for a range); the API does not paginate.
  * The two are merged by effective date into {@link FundingConditionsRow}s,
  * with every field the New York Fed does not publish here left null.
+ *
+ * The two rates publish at different times (SOFR about 08:00 ET, EFFR about
+ * 09:00 ET, each for the prior business day) and on slightly different
+ * calendars, so their newest prints can carry different effective dates.
+ * `latest` therefore reads the last {@link NYFED_LATEST_LOOKBACK} prints of
+ * each and returns the one row at the newest date BOTH carry, never a newest
+ * row holding one rate with the other null.
  *
  * @module vendor-reads/nyfed-reference-rates
  */
@@ -30,6 +37,12 @@ import type { VendorDateWindow, VendorRead, VendorReadFailure } from "./vendor-r
 
 /** The New York Fed markets API host. */
 export const NYFED_MARKETS_BASE_URL = "https://markets.newyorkfed.org";
+
+/**
+ * Prints of each rate read for `latest`: enough to span a holiday on either
+ * publisher's calendar plus a day of publication lag.
+ */
+export const NYFED_LATEST_LOOKBACK = 5;
 
 /** One rate's request path and how its print maps onto the row. */
 interface NyFedRateSpec {
@@ -83,7 +96,7 @@ function parsePrint(raw: unknown, spec: NyFedRateSpec): NyFedPrint | null {
 }
 
 function rateUrl(spec: NyFedRateSpec, window: VendorDateWindow): string {
-  if (window.kind === "latest") return `${NYFED_MARKETS_BASE_URL}${spec.path}/last/1.json`;
+  if (window.kind === "latest") return `${NYFED_MARKETS_BASE_URL}${spec.path}/last/${NYFED_LATEST_LOOKBACK}.json`;
   const url = new URL(`${NYFED_MARKETS_BASE_URL}${spec.path}/search.json`);
   url.searchParams.set("startDate", window.from ?? "");
   url.searchParams.set("endDate", window.to ?? "");
@@ -117,13 +130,48 @@ function mergeRevised(a: boolean | null, b: boolean | null): boolean | null {
   return a || b;
 }
 
+function mergePrints(prints: readonly NyFedPrint[]): Map<string, NyFedPrint> {
+  const byDate = new Map<string, NyFedPrint>();
+  for (const print of prints) {
+    const prior = byDate.get(print.date);
+    byDate.set(
+      print.date,
+      prior === undefined
+        ? print
+        : {
+            date: print.date,
+            measured: { ...prior.measured, ...print.measured },
+            revised: mergeRevised(prior.revised, print.revised),
+          },
+    );
+  }
+  return byDate;
+}
+
+/** The newest effective date every rate printed, or null. */
+function newestCommonDate(perRate: readonly (readonly NyFedPrint[])[]): string | null {
+  const [first, ...rest] = perRate.map((prints) => new Set(prints.map((print) => print.date)));
+  if (first === undefined) return null;
+  const common = [...first].filter((date) => rest.every((dates) => dates.has(date)));
+  return common.length === 0 ? null : common.reduce((a, b) => (a > b ? a : b));
+}
+
 /**
  * Read EFFR and SOFR from the New York Fed and merge them by date.
  *
- * Both rates are required: when the first fails nothing was read (`failed`);
- * when the second fails the first's prints are discarded and the read is
- * `incomplete` (`reference_incomplete`), never a row set carrying one rate
- * where the other silently went missing.
+ * Both rates are required. When the first request fails nothing was read
+ * (`failed`). When the second fails, or one rate returns no readable print
+ * while the other does, the read is `incomplete` (`reference_incomplete`,
+ * the prints discarded), never a row set carrying one rate where the other
+ * silently went missing. Neither rate printing anything is `empty`; every
+ * print unreadable is `failed` (`invalid_payload`).
+ *
+ * `latest` returns one row, at the newest date both rates printed; when they
+ * share no date in what was read the read is `incomplete`
+ * (`sources_misaligned`). A range returns every date either rate printed:
+ * the publishers' calendars differ (EFFR prints on a few days SOFR does not),
+ * so a date one of them did not print carries that rate as null, and the
+ * range's newest row can lack a rate whose print for it is not yet published.
  *
  * @param window - `latest`, or a range with both `from` and `to`.
  * @param http - The resolved transport.
@@ -143,8 +191,8 @@ export async function readNyFedFundingRows(
       pagesRead: 0,
     };
   }
-  const byDate = new Map<string, NyFedPrint>();
-  let unreadableRows = 0;
+  const perRate: NyFedPrint[][] = [];
+  const unreadablePerRate: number[] = [];
   let pagesRead = 0;
   for (const spec of NYFED_RATES) {
     const read = await readRate(spec, window, http);
@@ -155,41 +203,51 @@ export async function readNyFedFundingRows(
         kind: "incomplete",
         reason: "reference_incomplete",
         failure: read.failure,
-        rowsDiscarded: byDate.size + unreadableRows,
+        rowsDiscarded: perRate.flat().length + unreadablePerRate.reduce((a, b) => a + b, 0),
         requestedAtMs,
         receivedAtMs,
         pagesRead,
       };
     }
     pagesRead += 1;
-    unreadableRows += read.unreadable;
-    for (const print of read.prints) {
-      const prior = byDate.get(print.date);
-      byDate.set(
-        print.date,
-        prior === undefined
-          ? print
-          : {
-              date: print.date,
-              measured: { ...prior.measured, ...print.measured },
-              revised: mergeRevised(prior.revised, print.revised),
-            },
-      );
-    }
+    perRate.push([...read.prints]);
+    unreadablePerRate.push(read.unreadable);
   }
   const receivedAtMs = http.nowMs();
-  const rows = [...byDate.values()]
-    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
-    .map((print) => fundingConditionsRow(print.date, print.measured, print.revised));
-  if (rows.length === 0 && unreadableRows === 0) return { kind: "empty", requestedAtMs, receivedAtMs, pagesRead };
-  if (rows.length === 0) {
+  const readable = perRate.flat().length;
+  const unreadableRows = unreadablePerRate.reduce((a, b) => a + b, 0);
+  const timing = { requestedAtMs, receivedAtMs, pagesRead };
+  if (readable === 0 && unreadableRows === 0) return { kind: "empty", ...timing };
+  if (readable === 0) {
     return {
       kind: "failed",
       failure: vendorFailure("invalid_payload", `every print unreadable (${unreadableRows})`),
-      requestedAtMs,
-      receivedAtMs,
-      pagesRead,
+      ...timing,
     };
   }
-  return { kind: "complete", value: { rows, unreadableRows, delayed: false }, requestedAtMs, receivedAtMs, pagesRead };
+  const missing = NYFED_RATES.findIndex((_, index) => perRate[index].length === 0);
+  if (missing !== -1) {
+    const spec = NYFED_RATES[missing];
+    const unreadable = unreadablePerRate[missing];
+    return {
+      kind: "incomplete",
+      reason: "reference_incomplete",
+      failure:
+        unreadable > 0 ? vendorFailure("invalid_payload", `${spec.type}: every print unreadable (${unreadable})`) : null,
+      rowsDiscarded: readable + unreadableRows,
+      ...timing,
+    };
+  }
+  let prints = perRate.flat();
+  if (window.kind === "latest") {
+    const date = newestCommonDate(perRate);
+    if (date === null) {
+      return { kind: "incomplete", reason: "sources_misaligned", failure: null, rowsDiscarded: readable + unreadableRows, ...timing };
+    }
+    prints = prints.filter((print) => print.date === date);
+  }
+  const rows = [...mergePrints(prints).values()]
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+    .map((print) => fundingConditionsRow(print.date, print.measured, print.revised));
+  return { kind: "complete", value: { rows, unreadableRows, delayed: false }, ...timing };
 }

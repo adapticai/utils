@@ -12,11 +12,11 @@
 import {
   acquireMassiveToken,
   MASSIVE_REST_BASE_URL,
-  massiveAuthorize,
+  massiveAuthHeaders,
   parseMassivePage,
 } from "./massive-read-common";
 import { isIsoDate, resolveVendorHttp, vendorFailure } from "./vendor-http";
-import { readAllPages, type PagedRows } from "./vendor-paginate";
+import { pageBoundProblem, readAllPages, type PagedRows } from "./vendor-paginate";
 import type {
   VendorDateWindow,
   VendorHttpOptions,
@@ -75,8 +75,11 @@ export interface ReadFedV1RowsArgs<Row> extends VendorHttpOptions {
  */
 export async function readFedV1Rows<Row>(args: ReadFedV1RowsArgs<Row>): Promise<VendorRead<PagedRows<Row>>> {
   const http = resolveVendorHttp(args);
+  const maxPages = args.maxPages ?? DEFAULT_FED_V1_MAX_PAGES;
   const problem =
-    args.apiKey === "" ? vendorFailure("missing_api_key", "no Massive API key") : windowProblem(args.window);
+    args.apiKey === ""
+      ? vendorFailure("missing_api_key", "no Massive API key")
+      : (windowProblem(args.window) ?? pageBoundProblem(maxPages, "maxPages"));
   if (problem !== null) {
     const nowMs = http.nowMs();
     return { kind: "failed", failure: problem, requestedAtMs: nowMs, receivedAtMs: nowMs, pagesRead: 0 };
@@ -94,8 +97,8 @@ export async function readFedV1Rows<Row>(args: ReadFedV1RowsArgs<Row>): Promise<
   }
   return readAllPages({
     firstUrl: url.toString(),
-    authorize: massiveAuthorize(args.apiKey),
-    maxPages: latest ? 1 : (args.maxPages ?? DEFAULT_FED_V1_MAX_PAGES),
+    authHeaders: massiveAuthHeaders(args.apiKey),
+    maxPages: latest ? 1 : maxPages,
     http,
     parsePage: (body) => {
       const page = parseMassivePage(body, "results", args.parseRow, true);

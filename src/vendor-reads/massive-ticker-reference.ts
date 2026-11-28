@@ -14,7 +14,7 @@
 import {
   acquireMassiveToken,
   MASSIVE_REST_BASE_URL,
-  massiveAuthorize,
+  massiveAuthHeaders,
   parseMassivePage,
 } from "./massive-read-common";
 import {
@@ -24,7 +24,7 @@ import {
   stringOrNull,
   vendorFailure,
 } from "./vendor-http";
-import { readAllPages } from "./vendor-paginate";
+import { pageBoundProblem, readAllPages } from "./vendor-paginate";
 import type { VendorHttpOptions, VendorRead, VendorReadFailure } from "./vendor-read-types";
 
 /** The reference markets a US-equities snapshot can draw names from. */
@@ -114,6 +114,9 @@ export async function fetchTickerReference(
   if (options.date !== undefined && !isIsoDate(options.date)) {
     return failedBeforeRequest(vendorFailure("invalid_request", "date is not YYYY-MM-DD"), http.nowMs());
   }
+  const maxPages = options.maxPagesPerMarket ?? DEFAULT_REFERENCE_MAX_PAGES;
+  const boundProblem = pageBoundProblem(maxPages, "maxPagesPerMarket");
+  if (boundProblem !== null) return failedBeforeRequest(boundProblem, http.nowMs());
   const markets = options.markets ?? ["stocks"];
   const entries = new Map<string, TickerReferenceEntry>();
   let requestedAtMs: number | null = null;
@@ -128,8 +131,8 @@ export async function fetchTickerReference(
     if (options.date !== undefined) url.searchParams.set("date", options.date);
     const read = await readAllPages({
       firstUrl: url.toString(),
-      authorize: massiveAuthorize(options.apiKey),
-      maxPages: options.maxPagesPerMarket ?? DEFAULT_REFERENCE_MAX_PAGES,
+      authHeaders: massiveAuthHeaders(options.apiKey),
+      maxPages,
       http,
       parsePage: (body) => parseMassivePage(body, "results", parseReferenceRow, true),
       beforeRequest: acquireMassiveToken,

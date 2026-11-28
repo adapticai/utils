@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { fetchOptionsChainSnapshot } from "../../vendor-reads";
-import { fakeVendor, onPath, steppingClock, type FakeRoute } from "./fake-vendor-fetch";
+import { fakeVendor, keyInHeaderOnly, onPath, steppingClock, type FakeRoute } from "./fake-vendor-fetch";
 
 const KEY = "test-key-not-a-secret";
 const SPY_PATH = "/v3/snapshot/options/SPY";
@@ -91,7 +91,46 @@ describe("fetchOptionsChainSnapshot", () => {
 
     const pageLimits = vendor.calls.map((call) => call.searchParams.get("limit"));
     expect(pageLimits[0]).toBe("250");
-    for (const call of vendor.calls) expect(call.searchParams.get("apiKey")).toBe(KEY);
+    for (const request of vendor.requests) expect(keyInHeaderOnly(request, KEY)).toBe(true);
+    expect(read.value.duplicateRows).toBe(0);
+  });
+
+  it("keeps a contract repeated on a later page of the moving snapshot once, counting the repeat", async () => {
+    const repeated = { ...PAGE_3, results: [...PAGE_3.results, PAGE_1.results[1]] };
+    const vendor = fakeVendor(chainRoutes({ body: repeated }));
+    const read = await fetchOptionsChainSnapshot({ apiKey: KEY, underlying: "SPY", fetch: vendor.fetch, nowMs: steppingClock() });
+    expect(read.kind).toBe("complete");
+    if (read.kind !== "complete") return;
+    expect(read.value.contracts.map((c) => c.ticker)).toEqual([
+      "O:SPY261127C00600000",
+      "O:SPY261127P00600000",
+      "O:SPY261218C00600000",
+      "O:SPY261218P00600000",
+    ]);
+    expect(read.value.duplicateRows).toBe(1);
+  });
+
+  it("reads a zero day-bar price as absent and keeps a zero bid", async () => {
+    const body = {
+      status: "OK",
+      results: [
+        contract("O:SPY261127C00900000", "call", "2026-11-27", 0, {
+          day: { open: 0, close: 0, previous_close: 0.05, volume: 0, vwap: 0 },
+          last_quote: { bid: 0, ask: 0.01, last_updated: QUOTE_NS },
+        }),
+      ],
+    };
+    const vendor = fakeVendor([{ match: onPath(SPY_PATH), answer: { body } }]);
+    const read = await fetchOptionsChainSnapshot({ apiKey: KEY, underlying: "SPY", fetch: vendor.fetch, nowMs: steppingClock() });
+    expect(read.kind).toBe("complete");
+    if (read.kind !== "complete") return;
+    const [deep] = read.value.contracts;
+    expect(deep.day?.close).toBeNull();
+    expect(deep.day?.open).toBeNull();
+    expect(deep.day?.vwap).toBeNull();
+    expect(deep.day?.previousClose).toBe(0.05);
+    expect(deep.dayVolume).toBe(0);
+    expect(deep.lastQuote?.bid).toBe(0);
   });
 
   it("reports a later page's failure as incomplete with every row discarded", async () => {
@@ -157,10 +196,27 @@ describe("fetchOptionsChainSnapshot", () => {
     });
   });
 
-  it("rejects an empty underlying before any request", async () => {
+  it("rejects an empty underlying, an inverted or malformed expiration filter and a bad page bound before any request", async () => {
     const vendor = fakeVendor(chainRoutes());
-    const read = await fetchOptionsChainSnapshot({ apiKey: KEY, underlying: " ", fetch: vendor.fetch, nowMs: steppingClock() });
-    expect(read.kind === "failed" && read.failure.cause).toBe("invalid_request");
+    const reads = await Promise.all([
+      fetchOptionsChainSnapshot({ apiKey: KEY, underlying: " ", fetch: vendor.fetch }),
+      fetchOptionsChainSnapshot({
+        apiKey: KEY,
+        underlying: "SPY",
+        expirationDate: { gte: "2026-12-01", lte: "2026-11-27" },
+        fetch: vendor.fetch,
+      }),
+      fetchOptionsChainSnapshot({ apiKey: KEY, underlying: "SPY", expirationDate: { gte: "2026-02-30" }, fetch: vendor.fetch }),
+      fetchOptionsChainSnapshot({ apiKey: KEY, underlying: "SPY", maxPages: Number.NaN, fetch: vendor.fetch }),
+      fetchOptionsChainSnapshot({ apiKey: KEY, underlying: "SPY", maxPages: 0, fetch: vendor.fetch }),
+    ]);
+    expect(reads.map((read) => read.kind === "failed" && read.failure.detail)).toEqual([
+      "empty underlying",
+      "expiration gte is after lte",
+      "expiration bound is not YYYY-MM-DD",
+      "maxPages must be a positive integer",
+      "maxPages must be a positive integer",
+    ]);
     expect(vendor.calls).toHaveLength(0);
   });
 

@@ -11,7 +11,14 @@
  * `timeframe` (`REAL-TIME` / `DELAYED`) so a delayed grant is visible per
  * contract. A field the vendor omitted is null, never zero: the vendor omits
  * greeks for some contracts (deep in the money) and a day bar for a contract
- * that has not traded.
+ * that has not traded. A day-bar price field at or below zero is null too,
+ * since no trade prints there (a quote's zero bid is kept: it is a real
+ * quote meaning no bid).
+ *
+ * The chain is a moving snapshot read page by page, so a contract can appear
+ * on two pages. The first appearance is kept and the repeats are counted in
+ * `duplicateRows`, so a put/call or open-interest total never counts a
+ * contract twice.
  *
  * @module vendor-reads/massive-options-chain-snapshot
  */
@@ -19,7 +26,7 @@
 import {
   acquireMassiveToken,
   MASSIVE_REST_BASE_URL,
-  massiveAuthorize,
+  massiveAuthHeaders,
   parseMassivePage,
 } from "./massive-read-common";
 import {
@@ -27,13 +34,14 @@ import {
   finiteOrNull,
   isIsoDate,
   isoDateOrNull,
+  positivePriceOrNull,
   resolveVendorHttp,
   stringOrNull,
   vendorFailure,
   vendorInstant,
   type VendorInstant,
 } from "./vendor-http";
-import { readAllPages } from "./vendor-paginate";
+import { pageBoundProblem, readAllPages } from "./vendor-paginate";
 import type { VendorHttpOptions, VendorRead, VendorReadFailure } from "./vendor-read-types";
 
 /** A contract's right; `other` keeps a value the vendor sent outside call/put visible. */
@@ -47,7 +55,7 @@ export interface OptionsChainGreeks {
   readonly vega: number | null;
 }
 
-/** The day bar for a contract. */
+/** The day bar for a contract; a price field not above zero is null. */
 export interface OptionsChainDay {
   readonly open: number | null;
   readonly high: number | null;
@@ -120,6 +128,8 @@ export interface OptionsChainSnapshot {
   readonly contracts: readonly OptionsChainContract[];
   /** Rows without a contract ticker; counted, never silently dropped. */
   readonly unreadableRows: number;
+  /** Repeat appearances of a contract already read on an earlier page; counted, not kept. */
+  readonly duplicateRows: number;
   /** True when any page was marked plan-delayed. */
   readonly delayed: boolean;
 }
@@ -178,13 +188,13 @@ function parseDay(raw: unknown): OptionsChainDay | null {
   const day = asRecord(raw);
   if (day === null) return null;
   return {
-    open: finiteOrNull(day["open"]),
-    high: finiteOrNull(day["high"]),
-    low: finiteOrNull(day["low"]),
-    close: finiteOrNull(day["close"]),
+    open: positivePriceOrNull(day["open"]),
+    high: positivePriceOrNull(day["high"]),
+    low: positivePriceOrNull(day["low"]),
+    close: positivePriceOrNull(day["close"]),
     volume: finiteOrNull(day["volume"]),
-    vwap: finiteOrNull(day["vwap"]),
-    previousClose: finiteOrNull(day["previous_close"]),
+    vwap: positivePriceOrNull(day["vwap"]),
+    previousClose: positivePriceOrNull(day["previous_close"]),
   };
 }
 
@@ -257,7 +267,21 @@ function requestProblem(options: FetchOptionsChainSnapshotOptions): VendorReadFa
   if (gte !== undefined && lte !== undefined && gte > lte) {
     return vendorFailure("invalid_request", "expiration gte is after lte");
   }
-  return null;
+  return pageBoundProblem(options.maxPages ?? DEFAULT_CHAIN_MAX_PAGES, "maxPages");
+}
+
+function firstAppearances(rows: readonly OptionsChainContract[]): {
+  contracts: OptionsChainContract[];
+  duplicateRows: number;
+} {
+  const seen = new Set<string>();
+  const contracts: OptionsChainContract[] = [];
+  for (const row of rows) {
+    if (seen.has(row.ticker)) continue;
+    seen.add(row.ticker);
+    contracts.push(row);
+  }
+  return { contracts, duplicateRows: rows.length - contracts.length };
 }
 
 /**
@@ -290,19 +314,21 @@ export async function fetchOptionsChainSnapshot(
 
   const read = await readAllPages({
     firstUrl: url.toString(),
-    authorize: massiveAuthorize(options.apiKey),
+    authHeaders: massiveAuthHeaders(options.apiKey),
     maxPages: options.maxPages ?? DEFAULT_CHAIN_MAX_PAGES,
     http,
     parsePage: (body) => parseMassivePage(body, "results", parseContractRow, true),
     beforeRequest: acquireMassiveToken,
   });
   if (read.kind !== "complete") return read;
+  const { contracts, duplicateRows } = firstAppearances(read.value.rows);
   return {
     ...read,
     value: {
       underlying,
-      contracts: read.value.rows,
+      contracts,
       unreadableRows: read.value.unreadableRows,
+      duplicateRows,
       delayed: read.value.delayed,
     },
   };

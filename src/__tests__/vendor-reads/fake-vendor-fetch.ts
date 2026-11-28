@@ -23,10 +23,18 @@ export interface FakeRoute {
   readonly answer: FakeAnswer | ((url: URL) => FakeAnswer);
 }
 
+/** One request as the fake saw it. */
+export interface FakeRequest {
+  readonly url: URL;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly redirect: string;
+}
+
 /** The fake and its request log. */
 export interface FakeVendor {
   readonly fetch: VendorFetch;
   readonly calls: URL[];
+  readonly requests: FakeRequest[];
 }
 
 /**
@@ -35,9 +43,11 @@ export interface FakeVendor {
  */
 export function fakeVendor(routes: readonly FakeRoute[]): FakeVendor {
   const calls: URL[] = [];
-  const fetchImpl: VendorFetch = async (raw) => {
+  const requests: FakeRequest[] = [];
+  const fetchImpl: VendorFetch = async (raw, init) => {
     const url = new URL(raw);
     calls.push(url);
+    requests.push({ url, headers: init.headers, redirect: init.redirect });
     const route = routes.find((candidate) => candidate.match(url));
     if (route === undefined) {
       return new Response(`unrouted ${url.pathname}`, { status: 599 });
@@ -49,7 +59,19 @@ export function fakeVendor(routes: readonly FakeRoute[]): FakeVendor {
     const text = answer.text ?? JSON.stringify(answer.body ?? {});
     return new Response(text, { status: answer.status ?? 200, headers: answer.headers ?? {} });
   };
-  return { fetch: fetchImpl, calls };
+  return { fetch: fetchImpl, calls, requests };
+}
+
+/**
+ * Assert-friendly view of credential placement: true when the request sent
+ * the key as a Bearer header, kept it out of the URL, and refused redirects.
+ */
+export function keyInHeaderOnly(request: FakeRequest, key: string): boolean {
+  return (
+    request.headers["Authorization"] === `Bearer ${key}` &&
+    !request.url.toString().includes(key) &&
+    request.redirect === "manual"
+  );
 }
 
 /** Match a URL by path and, optionally, a query parameter value. */

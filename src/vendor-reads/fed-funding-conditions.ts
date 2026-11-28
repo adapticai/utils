@@ -13,7 +13,10 @@
  *   markets API, needing no credential (the fields it does not publish here
  *   are null), and carrying the publisher's revision flag.
  *
- * Rates are in PERCENT and volumes in USD billions, as published.
+ * Rates are in PERCENT and volumes and amounts in USD billions, as
+ * published (the Massive endpoint documents every `*_volume` and `*_amount`
+ * field in billions of US dollars; the New York Fed's `volumeInBillions`
+ * says so in its name).
  *
  * @module vendor-reads/fed-funding-conditions
  */
@@ -42,7 +45,11 @@ export interface FundingConditions {
   readonly volumeUnit: "usd_billions";
   /** Neither source exposes a publication vintage here; `receivedAtMs` is each value's vintage. */
   readonly vintage: "receipt";
-  /** Rows in ascending date order (a single row for `latest` from Massive). */
+  /**
+   * Rows in ascending date order. `latest` is a single row from either
+   * source; from the New York Fed it is the newest date carrying both EFFR
+   * and SOFR.
+   */
   readonly rows: readonly FundingConditionsRow[];
   /** Rows without a date, of the wrong rate type, or with a mis-typed field; counted, never silently dropped. */
   readonly unreadableRows: number;
@@ -111,9 +118,11 @@ function parseMassiveFundingRow(raw: unknown): FundingConditionsRow | null {
  *
  * Outcomes: `complete` with the rows; `empty` when the window holds no
  * observation; `incomplete` when a Massive range stops early or, for the New
- * York Fed, when one of the two rates fails after the other was read (rows
- * discarded); `failed` when the first request fails (`rate_limited` carries
- * the vendor's `Retry-After`) or the request is invalid.
+ * York Fed, when one of the two rates fails or has no readable print while
+ * the other has (`reference_incomplete`), or `latest` finds no date both
+ * printed (`sources_misaligned`), the rows discarded; `failed` when the first
+ * request fails (`rate_limited` carries the vendor's `Retry-After`) or the
+ * request is invalid.
  *
  * @param options - See {@link FetchFedFundingConditionsOptions}.
  * @returns The funding-conditions outcome.

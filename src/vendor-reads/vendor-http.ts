@@ -35,6 +35,7 @@ const HTTP_TOO_MANY_REQUESTS = 429;
 const HTTP_UNAUTHORIZED = 401;
 const HTTP_FORBIDDEN = 403;
 const HTTP_CLIENT_ERROR_MIN = 400;
+const HTTP_REDIRECT_MIN = 300;
 const HTTP_SERVER_ERROR_MIN = 500;
 
 /**
@@ -47,7 +48,8 @@ export function resolveVendorHttp(options: VendorHttpOptions): ResolvedVendorHtt
   return {
     fetch:
       options.fetch ??
-      ((url, init): Promise<Response> => fetch(url, { headers: init.headers, signal: init.signal })),
+      ((url, init): Promise<Response> =>
+        fetch(url, { headers: init.headers, signal: init.signal, redirect: init.redirect })),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUTS.MASSIVE_API,
     nowMs: options.nowMs ?? ((): number => Date.now()),
   };
@@ -91,6 +93,7 @@ function classifyStatus(status: number): VendorReadFailureCause {
   if (status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN) return "auth_failed";
   if (status >= HTTP_SERVER_ERROR_MIN) return "server_error";
   if (status >= HTTP_CLIENT_ERROR_MIN) return "client_error";
+  if (status >= HTTP_REDIRECT_MIN) return "vendor_redirect";
   return "invalid_payload";
 }
 
@@ -106,18 +109,26 @@ function transportDetail(error: unknown): string {
 
 /**
  * GET `url` and parse its JSON body. Never rejects for a vendor or network
- * failure; the URL (which may carry a credential) is never logged or returned.
+ * failure. A redirect is answered as `vendor_redirect`, never followed, so a
+ * credential header can never reach a host the caller did not name; neither
+ * the URL nor a header value is logged or returned.
  *
  * @param url - The request URL.
  * @param http - The resolved transport.
+ * @param headers - Extra request headers (the credential), sent on this request only.
  * @returns The parsed body, or the classified failure.
  */
-export async function getVendorJson(url: string, http: ResolvedVendorHttp): Promise<VendorJsonGet> {
+export async function getVendorJson(
+  url: string,
+  http: ResolvedVendorHttp,
+  headers: Readonly<Record<string, string>> = {},
+): Promise<VendorJsonGet> {
   let response: Response;
   try {
     response = await http.fetch(url, {
-      headers: { Accept: "application/json" },
+      headers: { ...headers, Accept: "application/json" },
       signal: AbortSignal.timeout(http.timeoutMs),
+      redirect: "manual",
     });
   } catch (error) {
     return { ok: false, failure: vendorFailure("transport_error", transportDetail(error)), receivedAtMs: http.nowMs() };
@@ -162,6 +173,17 @@ export function asRecord(value: unknown): Readonly<Record<string, unknown>> | nu
 /** A finite number, or null when the vendor sent anything else (absence stays absence). */
 export function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * A traded price: a finite number above zero, else null. A trade cannot
+ * print at or below zero, so a zero in a price field is the vendor's
+ * not-yet-populated placeholder (a bar reset for the new session, a listing
+ * with no prior session), never a measured price.
+ */
+export function positivePriceOrNull(value: unknown): number | null {
+  const price = finiteOrNull(value);
+  return price !== null && price > 0 ? price : null;
 }
 
 /** A non-empty string, or null. */

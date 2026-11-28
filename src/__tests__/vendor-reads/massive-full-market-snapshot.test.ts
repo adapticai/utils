@@ -5,7 +5,7 @@ import {
   fetchTickerReference,
   type TickerReference,
 } from "../../vendor-reads";
-import { fakeVendor, onPath, steppingClock, type FakeRoute } from "./fake-vendor-fetch";
+import { fakeVendor, keyInHeaderOnly, onPath, steppingClock, type FakeRoute } from "./fake-vendor-fetch";
 
 const SNAPSHOT_PATH = "/v2/snapshot/locale/us/markets/stocks/tickers";
 const REFERENCE_PATH = "/v3/reference/tickers";
@@ -33,7 +33,13 @@ const SNAPSHOT_BODY = {
       prevDay: { c: 598.1, v: 70_000_000 },
       updated: TRADE_NS,
     },
-    { ticker: "ZZNEW", day: { v: 0 }, prevDay: {}, updated: TRADE_NS },
+    {
+      ticker: "ZZNEW",
+      day: { o: 0, h: 0, l: 0, c: 0, v: 0, vw: 0 },
+      prevDay: { o: 0, h: 0, l: 0, c: 0, v: 0, vw: 0 },
+      lastTrade: { p: 0, s: 0, t: 0, x: 0 },
+      updated: TRADE_NS,
+    },
     { day: { v: 10 } },
   ],
 };
@@ -79,10 +85,36 @@ describe("fetchFullMarketSnapshot", () => {
     expect(byTicker.get("SPY")?.lastTrade).toBeNull();
     expect(byTicker.get("SPY")?.prevDay?.open).toBeNull();
     expect(byTicker.get("ZZNEW")?.tickerType).toBeNull();
-    expect(byTicker.get("ZZNEW")?.prevDay?.close).toBeNull();
+    expect(byTicker.get("ZZNEW")?.day).toBeNull();
+    expect(byTicker.get("ZZNEW")?.prevDay).toBeNull();
+    expect(byTicker.get("ZZNEW")?.lastTrade?.price).toBeNull();
+    expect(byTicker.get("ZZNEW")?.lastTrade?.at.atMs).toBeNull();
     expect(read.value.namesWithoutReference).toBe(1);
     expect(read.value.unreadableRows).toBe(1);
     expect(read.value.referenceMarkets).toEqual(["stocks"]);
+    expect(read.value.snapshotReceivedAtMs).toBeLessThan(read.value.referenceReceivedAtMs);
+    expect(read.receivedAtMs).toBe(read.value.referenceReceivedAtMs);
+  });
+
+  it("reads a placeholder price of zero as absent, keeping a real bar's measured zero volume", async () => {
+    const body = {
+      status: "OK",
+      tickers: [
+        {
+          ticker: "AAPL",
+          day: { o: 0, h: 0, l: 0, c: 0, v: 0, vw: 0 },
+          prevDay: { o: 228, h: 231, l: 227, c: 229.9, v: 0, vw: 229.1 },
+          updated: TRADE_NS,
+        },
+      ],
+    };
+    const vendor = fakeVendor(routes({ snapshot: { body } }));
+    const read = await fetchFullMarketSnapshot({ apiKey: KEY, fetch: vendor.fetch, nowMs: steppingClock() });
+    expect(read.kind).toBe("complete");
+    if (read.kind !== "complete") return;
+    const [aapl] = read.value.names;
+    expect(aapl.day).toBeNull();
+    expect(aapl.prevDay).toEqual({ open: 228, high: 231, low: 227, close: 229.9, volume: 0, vwap: 229.1 });
   });
 
   it("puts the key on every page, including next_url, and excludes OTC by default", async () => {
@@ -90,7 +122,7 @@ describe("fetchFullMarketSnapshot", () => {
     await fetchFullMarketSnapshot({ apiKey: KEY, fetch: vendor.fetch, nowMs: steppingClock() });
 
     expect(vendor.calls).toHaveLength(3);
-    for (const call of vendor.calls) expect(call.searchParams.get("apiKey")).toBe(KEY);
+    for (const request of vendor.requests) expect(keyInHeaderOnly(request, KEY)).toBe(true);
     expect(vendor.calls[0].searchParams.get("include_otc")).toBe("false");
     expect(vendor.calls[1].searchParams.get("market")).toBe("stocks");
     expect(vendor.calls[1].searchParams.get("limit")).toBe("1000");
@@ -113,10 +145,39 @@ describe("fetchFullMarketSnapshot", () => {
     expect(read.kind === "complete" && read.value.referenceMarkets).toEqual(["stocks", "otc"]);
   });
 
-  it("reads an empty snapshot as empty, not as a failure", async () => {
+  it("reads an empty snapshot as empty, not as a failure, with or without a tickers array", async () => {
     const vendor = fakeVendor(routes({ snapshot: { body: { status: "OK", count: 0, tickers: [] } } }));
     const read = await fetchFullMarketSnapshot({ apiKey: KEY, fetch: vendor.fetch, nowMs: steppingClock() });
     expect(read.kind).toBe("empty");
+
+    const omitted = fakeVendor(routes({ snapshot: { body: { status: "OK", count: 0 } } }));
+    const omittedRead = await fetchFullMarketSnapshot({ apiKey: KEY, fetch: omitted.fetch, nowMs: steppingClock() });
+    expect(omittedRead.kind).toBe("empty");
+  });
+
+  it("answers a redirect as vendor_redirect without following it", async () => {
+    const vendor = fakeVendor(
+      routes({ snapshot: { status: 302, headers: { Location: "https://elsewhere.example/v2/snapshot" } } }),
+    );
+    const read = await fetchFullMarketSnapshot({ apiKey: KEY, fetch: vendor.fetch, nowMs: steppingClock() });
+    expect(read.kind === "failed" && read.failure.cause).toBe("vendor_redirect");
+    expect(vendor.requests).toHaveLength(1);
+    expect(vendor.requests[0].redirect).toBe("manual");
+  });
+
+  it("rejects a page bound that is not a positive integer before any request", async () => {
+    const vendor = fakeVendor(routes());
+    for (const bound of [Number.NaN, 0, -1, 1.5]) {
+      const snapshotBound = await fetchFullMarketSnapshot({ apiKey: KEY, maxSnapshotPages: bound, fetch: vendor.fetch });
+      const referenceBound = await fetchFullMarketSnapshot({
+        apiKey: KEY,
+        maxReferencePagesPerMarket: bound,
+        fetch: vendor.fetch,
+      });
+      expect(snapshotBound.kind === "failed" && snapshotBound.failure.cause).toBe("invalid_request");
+      expect(referenceBound.kind === "failed" && referenceBound.failure.cause).toBe("invalid_request");
+    }
+    expect(vendor.calls).toHaveLength(0);
   });
 
   it("reports a reference page failure as incomplete and discards the names", async () => {
@@ -188,6 +249,28 @@ describe("fetchTickerReference", () => {
     });
     expect(read.kind === "incomplete" && read.reason).toBe("page_bound_reached");
     expect(read.kind === "incomplete" && read.rowsDiscarded).toBe(1);
+  });
+
+  it("reports the first market failing as failed, and a later market failing as incomplete", async () => {
+    const first = fakeVendor([{ match: onPath(REFERENCE_PATH), answer: { status: 500 } }]);
+    const firstRead = await fetchTickerReference({ apiKey: KEY, fetch: first.fetch, nowMs: steppingClock() });
+    expect(firstRead.kind === "failed" && firstRead.failure.cause).toBe("server_error");
+
+    const later = fakeVendor([
+      { match: onPath(REFERENCE_PATH, ["market", "otc"]), answer: { status: 500 } },
+      ...routes(),
+    ]);
+    const laterRead = await fetchTickerReference({
+      apiKey: KEY,
+      markets: ["stocks", "otc"],
+      fetch: later.fetch,
+      nowMs: steppingClock(),
+    });
+    expect(laterRead.kind).toBe("incomplete");
+    if (laterRead.kind !== "incomplete") return;
+    expect(laterRead.reason).toBe("page_failed");
+    expect(laterRead.rowsDiscarded).toBe(2);
+    expect(laterRead.pagesRead).toBe(2);
   });
 
   it("reports a repeated cursor as a pagination loop", async () => {

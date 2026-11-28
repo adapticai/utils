@@ -9,11 +9,21 @@
  * `updated` instant, and the ticker type and market from the reference. Every
  * numeric field the vendor omitted is null, never zero.
  *
+ * A zero in a price field is not a price: a trade cannot print at or below
+ * zero, so a bar whose every price field is zero or absent (the vendor's
+ * placeholder for a session not yet traded, or a listing with no prior
+ * session) reads as no bar at all (null, volume included, since its volume
+ * is the same placeholder), and a last trade priced at zero keeps a null
+ * price. A breadth count therefore cannot read a placeholder close as a
+ * decline or a placeholder volume as a measured one.
+ *
  * The vendor documents this snapshot as one response for the whole market
  * (no cursor). The read still follows a `next_url` if one is ever sent, so a
  * paginated answer can never be read as the whole market. The snapshot is
- * cleared at 03:30 ET and repopulates from 04:00 ET, so an empty answer in
- * that window is `empty`, a measurement, not a failure.
+ * cleared at 03:30 ET and repopulates from 04:00 ET, so an answer with no
+ * names in that window (an empty `tickers` array, or none at all, as other
+ * Massive endpoints omit an empty `results`) is `empty`, a measurement, not
+ * a failure.
  *
  * @module vendor-reads/massive-full-market-snapshot
  */
@@ -21,7 +31,7 @@
 import {
   acquireMassiveToken,
   MASSIVE_REST_BASE_URL,
-  massiveAuthorize,
+  massiveAuthHeaders,
   parseMassivePage,
 } from "./massive-read-common";
 import {
@@ -32,16 +42,20 @@ import {
 import {
   asRecord,
   finiteOrNull,
+  positivePriceOrNull,
   resolveVendorHttp,
   stringOrNull,
   vendorFailure,
   vendorInstant,
   type VendorInstant,
 } from "./vendor-http";
-import { readAllPages } from "./vendor-paginate";
+import { pageBoundProblem, readAllPages } from "./vendor-paginate";
 import type { VendorHttpOptions, VendorRead } from "./vendor-read-types";
 
-/** A daily bar as the snapshot reports it; each field null when absent. */
+/**
+ * A daily bar as the snapshot reports it; each field null when absent, and
+ * each price field null when not above zero.
+ */
 export interface SnapshotDailyBar {
   readonly open: number | null;
   readonly high: number | null;
@@ -94,6 +108,13 @@ export interface FullMarketSnapshot {
   readonly referenceMarkets: readonly TickerReferenceMarket[];
   readonly referenceAsOfDate: string | null;
   readonly referenceReceivedAtMs: number;
+  /**
+   * When the snapshot's last page was received. The read's own
+   * `receivedAtMs` is the end of the whole read, which includes the
+   * reference pages read after the snapshot; a staleness check on the names
+   * must use this instant, not that one.
+   */
+  readonly snapshotReceivedAtMs: number;
 }
 
 /** Options for {@link fetchFullMarketSnapshot}. */
@@ -119,14 +140,15 @@ export const DEFAULT_SNAPSHOT_MAX_PAGES = 20;
 function parseBar(raw: unknown): SnapshotDailyBar | null {
   const bar = asRecord(raw);
   if (bar === null) return null;
-  return {
-    open: finiteOrNull(bar["o"]),
-    high: finiteOrNull(bar["h"]),
-    low: finiteOrNull(bar["l"]),
-    close: finiteOrNull(bar["c"]),
-    volume: finiteOrNull(bar["v"]),
-    vwap: finiteOrNull(bar["vw"]),
+  const prices = {
+    open: positivePriceOrNull(bar["o"]),
+    high: positivePriceOrNull(bar["h"]),
+    low: positivePriceOrNull(bar["l"]),
+    close: positivePriceOrNull(bar["c"]),
+    vwap: positivePriceOrNull(bar["vw"]),
   };
+  if (Object.values(prices).every((price) => price === null)) return null;
+  return { ...prices, volume: finiteOrNull(bar["v"]) };
 }
 
 function parseLastTrade(raw: unknown): SnapshotLastTrade | null {
@@ -134,7 +156,7 @@ function parseLastTrade(raw: unknown): SnapshotLastTrade | null {
   if (trade === null) return null;
   const conditions = trade["c"];
   return {
-    price: finiteOrNull(trade["p"]),
+    price: positivePriceOrNull(trade["p"]),
     size: finiteOrNull(trade["s"]),
     at: vendorInstant(trade["t"]),
     exchangeId: finiteOrNull(trade["x"]),
@@ -187,15 +209,25 @@ export async function fetchFullMarketSnapshot(
       pagesRead: 0,
     };
   }
+  const maxSnapshotPages = options.maxSnapshotPages ?? DEFAULT_SNAPSHOT_MAX_PAGES;
+  const boundProblem =
+    pageBoundProblem(maxSnapshotPages, "maxSnapshotPages") ??
+    (options.maxReferencePagesPerMarket === undefined
+      ? null
+      : pageBoundProblem(options.maxReferencePagesPerMarket, "maxReferencePagesPerMarket"));
+  if (boundProblem !== null) {
+    const nowMs = http.nowMs();
+    return { kind: "failed", failure: boundProblem, requestedAtMs: nowMs, receivedAtMs: nowMs, pagesRead: 0 };
+  }
   const includeOtc = options.includeOtc ?? false;
   const url = new URL(`${MASSIVE_REST_BASE_URL}/v2/snapshot/locale/us/markets/stocks/tickers`);
   url.searchParams.set("include_otc", String(includeOtc));
   const snapshot = await readAllPages({
     firstUrl: url.toString(),
-    authorize: massiveAuthorize(options.apiKey),
-    maxPages: options.maxSnapshotPages ?? DEFAULT_SNAPSHOT_MAX_PAGES,
+    authHeaders: massiveAuthHeaders(options.apiKey),
+    maxPages: maxSnapshotPages,
     http,
-    parsePage: (body) => parseMassivePage(body, "tickers", parseSnapshotRow, false),
+    parsePage: (body) => parseMassivePage(body, "tickers", parseSnapshotRow, true),
     beforeRequest: acquireMassiveToken,
   });
   if (snapshot.kind !== "complete") return snapshot;
@@ -247,6 +279,7 @@ export async function fetchFullMarketSnapshot(
       referenceMarkets: reference.markets,
       referenceAsOfDate: reference.asOfDate,
       referenceReceivedAtMs: reference.receivedAtMs,
+      snapshotReceivedAtMs: snapshot.receivedAtMs,
     },
     requestedAtMs: snapshot.requestedAtMs,
     receivedAtMs,

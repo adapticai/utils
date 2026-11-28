@@ -25,12 +25,16 @@
  * - `missing_api_key`: the read needs a credential and none was passed; no
  *   request was made.
  * - `invalid_request`: the caller's arguments cannot form a valid request
- *   (an empty underlying, a malformed date); no request was made.
+ *   (an empty underlying, a malformed date, a page bound that is not a
+ *   positive integer); no request was made.
  * - `rate_limited`: the vendor answered HTTP 429, or the process-wide
  *   limiter for the vendor timed out before a request slot freed up.
  * - `auth_failed`: HTTP 401 or 403.
  * - `client_error`: any other HTTP 4xx.
  * - `server_error`: HTTP 5xx.
+ * - `vendor_redirect`: the vendor answered HTTP 3xx. A redirect is never
+ *   followed: the credential travels in a header, and following a redirect
+ *   to another host would hand it to that host.
  * - `transport_error`: the request did not complete (network, timeout).
  * - `invalid_payload`: the body is not JSON, not the documented shape, or a
  *   pagination link points away from the vendor's own host.
@@ -43,6 +47,7 @@ export type VendorReadFailureCause =
   | "auth_failed"
   | "client_error"
   | "server_error"
+  | "vendor_redirect"
   | "transport_error"
   | "invalid_payload"
   | "vendor_error";
@@ -66,13 +71,18 @@ export interface VendorReadFailure {
  * - `pagination_loop`: the vendor offered a next-page link already read.
  * - `reference_incomplete`: a read the result depends on (the ticker
  *   reference that types a full-market snapshot, or one of the two New York
- *   Fed rates) did not finish.
+ *   Fed rates) did not finish, or returned no readable observation while the
+ *   other did.
+ * - `sources_misaligned`: two sources that must be read as a pair (the New
+ *   York Fed's EFFR and SOFR on `latest`) share no observation date in what
+ *   was read, so no aligned observation exists.
  */
 export type VendorReadIncompleteReason =
   | "page_failed"
   | "page_bound_reached"
   | "pagination_loop"
-  | "reference_incomplete";
+  | "reference_incomplete"
+  | "sources_misaligned";
 
 /** When a read ran, measured by the injected clock. */
 export interface VendorReadTiming {
@@ -107,11 +117,17 @@ export type VendorRead<T> =
 
 /**
  * A caller-supplied `fetch`. The default is the global `fetch`; tests and
- * replay inject recorded responses here.
+ * replay inject recorded responses here. An implementation must honour
+ * `redirect: "manual"` (answer the 3xx rather than follow it), because the
+ * `Authorization` header carries the credential.
  */
 export type VendorFetch = (
   url: string,
-  init: { readonly headers: Readonly<Record<string, string>>; readonly signal: AbortSignal },
+  init: {
+    readonly headers: Readonly<Record<string, string>>;
+    readonly signal: AbortSignal;
+    readonly redirect: "manual";
+  },
 ) => Promise<Response>;
 
 /** Transport options every read in this folder accepts. */
