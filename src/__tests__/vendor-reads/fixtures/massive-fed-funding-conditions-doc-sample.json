@@ -1,0 +1,16 @@
+{
+  "count": 1,
+  "request_id": 1,
+  "results": [
+    {
+      "date": "2025-06-02",
+      "effective_fed_funds_rate": 4.33,
+      "fed_funds_target_lower": 4.25,
+      "fed_funds_target_upper": 4.5,
+      "interest_on_reserve_balances": 4.4,
+      "secured_overnight_financing_rate": 4.31,
+      "sofr_volume": 2214
+    }
+  ],
+  "status": "OK"
+}

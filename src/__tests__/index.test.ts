@@ -130,7 +130,13 @@ import {
   createBrokerClient,
   isAlpacaBrokerCredentials,
   UnsupportedBrokerError,
+  fetchFullMarketSnapshot,
+  fetchTickerReference,
+  fetchOptionsChainSnapshot,
+  fetchFedTreasuryYields,
+  fetchFedFundingConditions,
 } from "../index";
+import * as vendorReads from "../vendor-reads";
 import { createBrokerClient as factoryCreateBrokerClient } from "../broker/factory";
 import { UnsupportedBrokerError as errorsUnsupportedBrokerError } from "../errors";
 
@@ -199,5 +205,15 @@ describe("multi-broker exports (SP2 additive layer)", () => {
   it("leaves the frozen Alpaca factory exports intact", () => {
     expect(typeof createAlpacaTradingAPI).toBe("function");
     expect(typeof createAlpacaMarketDataAPI).toBe("function");
+  });
+});
+
+describe("macro-fabric vendor reads (A-19)", () => {
+  it("exports the four wrappers and the ticker reference from the package root", () => {
+    expect(fetchFullMarketSnapshot).toBe(vendorReads.fetchFullMarketSnapshot);
+    expect(fetchTickerReference).toBe(vendorReads.fetchTickerReference);
+    expect(fetchOptionsChainSnapshot).toBe(vendorReads.fetchOptionsChainSnapshot);
+    expect(fetchFedTreasuryYields).toBe(vendorReads.fetchFedTreasuryYields);
+    expect(fetchFedFundingConditions).toBe(vendorReads.fetchFedFundingConditions);
   });
 });
