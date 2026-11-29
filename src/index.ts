@@ -291,6 +291,12 @@ export type {
 } from "./trading-policy/schemas";
 export { DEFAULT_TRADING_POLICY } from "./trading-policy/defaults/default-trading-policy";
 
+// Paginated, typed vendor reads for the macro / cross-asset fabric: the
+// Massive full-market and options-chain snapshots, the Treasury par curve and
+// overnight funding conditions. Each resolves to complete / empty /
+// incomplete / failed and never returns rows from a partial page set.
+export * from "./vendor-reads";
+
 // Export TokenProvider type for Apollo client auth
 export type { TokenProvider } from "./adaptic";
 
